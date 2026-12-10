@@ -191,24 +191,39 @@ impl ToneMap {
     /// gain map only lifts highlights), then the highlights gain up to `peak − 1` more as in
     /// [`ToneMap::hdr`].
     pub fn camera_hdr(curve: &CameraTone, contrast: f64, whites: f64, blacks: f64, peak: f32) -> ToneMap {
-        ToneMap::camera_with(|y| curve.apply(y), curve.chroma, contrast, whites, blacks, peak)
+        ToneMap::camera_with(|y| curve.apply(y), curve.chroma, contrast, whites, blacks, peak, false)
     }
 
     /// [`ToneMap::camera_hdr`] of process V5: past its last knot the camera curve rolls off in stops
     /// ([`CameraTone::apply_rolloff`]) instead of closing on white within a stop of the sensor's.
     pub fn camera_rolloff_hdr(curve: &CameraTone, contrast: f64, whites: f64, blacks: f64, peak: f32) -> ToneMap {
-        ToneMap::camera_with(|y| curve.apply_rolloff(y), curve.chroma, contrast, whites, blacks, peak)
+        ToneMap::camera_with(|y| curve.apply_rolloff(y), curve.chroma, contrast, whites, blacks, peak, true)
     }
 
-    fn camera_with(curve: impl Fn(f32) -> f32, chroma: [f32; CHROMA_N], contrast: f64, whites: f64, blacks: f64, peak: f32) -> ToneMap {
+    fn camera_with(curve: impl Fn(f32) -> f32, chroma: [f32; CHROMA_N], contrast: f64, whites: f64, blacks: f64, peak: f32, tone1: bool) -> ToneMap {
         let peak = if peak.is_finite() { peak.max(1.0) } else { 1.0 };
-        let adjustment = Self::display(contrast, whites, blacks);
-        let neutral = contrast == 0.0 && whites == 0.0 && blacks == 0.0;
+        // TONE1 (temporary, upstream #1371, drop when fixed upstream): Whites moves the scene white point, ±1.6 EV as on
+        // the generic curve, instead of only the display tweak: a gain rising over the stops this camera curve renders
+        // from 8-bit about 77 to 230 (no higher than 1 EV under grey to 2.9 EV over it, at least 2.5 EV wide so the
+        // curve stays monotone), since a low-key camera curve lifts its upper tones well below grey. `tone1`: the V5 on
+        // curve (`camera_rolloff_hdr`); V1 to V4 keep their look.
+        let display_whites = if tone1 { 0.0 } else { whites };
+        let adjustment = Self::display(contrast, display_whites, blacks);
+        let neutral = contrast == 0.0 && display_whites == 0.0 && blacks == 0.0;
+        let white_shift = if tone1 { 1.6 * (whites as f32 / 100.0) } else { 0.0 };
         let top = (2.9 - 1.6 * (whites as f32 / 100.0) + peak.log2() + 1.0).max(HDR_FROM_EV + 0.5);
+        let reaches = |display: f32, fallback: f32| {
+            (0..=((2.9 - LUT_MIN_EV) * 16.0) as usize)
+                .map(|k| LUT_MIN_EV + k as f32 / 16.0)
+                .find(|ev| curve(GREY * ev.exp2()).max(0.0).powf(1.0 / 2.2) >= display)
+                .unwrap_or(fallback)
+        };
+        let knee = if white_shift == 0.0 { -1.0 } else { reaches(0.3, -1.0).min(-1.0) };
+        let shoulder = if white_shift == 0.0 { 2.9 } else { reaches(0.9, 2.9).clamp(knee + 2.5, 2.9) };
         let lut = (0..LUT_N)
             .map(|i| {
                 let ev = LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32;
-                let y = curve(GREY * 2f32.powf(ev));
+                let y = curve(GREY * 2f32.powf(ev + white_shift * smooth(knee, shoulder, ev)));
                 let o = if neutral { y } else { adjustment.apply(y) };
                 if peak > 1.0 { (o + (peak - 1.0) * smooth(HDR_FROM_EV, top, ev)).clamp(0.0, peak) } else { o }
             })
@@ -692,5 +707,30 @@ mod tests {
         assert!(ToneMap::new(0.0, 60.0, 0.0).apply(0.8) > base.apply(0.8));
         assert!(ToneMap::new(0.0, 0.0, -60.0).apply(0.01) < base.apply(0.01));
         assert!(ToneMap::new(0.0, 0.0, 60.0).apply(0.01) > base.apply(0.01));
+    }
+
+    /// TONE1 (temporary, upstream #1371, drop when fixed upstream): on a camera curve Whites moves the
+    /// scene white point (as on the generic curve) instead of only a display tweak: ±100 moves the
+    /// upper tones well apart, the white point moves 1.6 EV, tones well below the knee keep the
+    /// camera's look, and the curve stays monotone.
+    #[test]
+    fn tone1_whites_move_a_camera_curves_white_point() {
+        let tone = CameraTone::new(knots()).unwrap();
+        let at = |w: f64| ToneMap::camera_rolloff_hdr(&tone, 0.0, w, 0.0, 1.0);
+        let (plain, up, down) = (at(0.0), at(100.0), at(-100.0));
+        let enc = |v: f32| v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0;
+        let y = GREY * 2.0;
+        assert!(enc(up.apply(y)) > enc(plain.apply(y)) + 25.0, "{} vs {}", enc(up.apply(y)), enc(plain.apply(y)));
+        assert!(enc(down.apply(y)) < enc(plain.apply(y)) - 25.0, "{} vs {}", enc(down.apply(y)), enc(plain.apply(y)));
+        // past the knee's top the white point has moved the whole 1.6 EV
+        assert!((up.apply(GREY * 8.0) - plain.apply(GREY * 8.0 * 1.6f32.exp2())).abs() < 2e-3);
+        assert!((down.apply(GREY * 8.0 * 1.6f32.exp2()) - plain.apply(GREY * 8.0)).abs() < 2e-3);
+        for ev in [-8.0f32, -6.0, -4.0] {
+            let y = GREY * ev.exp2();
+            assert!((up.apply(y) - plain.apply(y)).abs() < 1e-6 && (down.apply(y) - plain.apply(y)).abs() < 1e-6, "{ev}");
+        }
+        for map in [&up, &down] {
+            assert!(map.lut.windows(2).all(|w| w[1] >= w[0]));
+        }
     }
 }
