@@ -75,6 +75,10 @@ const DEPTH: f32 = 0.2;
 /// can't speak for the channels that clipped, and the rim can be another surface, like a white window frame
 /// around a bright view.)
 const AGREE: (f32, f32) = (0.15, 0.4);
+/// A pixel that rules neutral out keeps its rim's colour (see [`palest`]) where that contradicts its channels by less than
+/// `BETTER.0` of what neutral does, and not at all from `BETTER.1` on: a sky is often a little bluer than its rim, which is
+/// no reason to call it neutral, while foliage below it is further off than neutral is.
+const BETTER: (f32, f32) = (0.5, 1.0);
 /// On the way from the first channel clipping to the last, a partly clipped pixel's brightness goes over to the
 /// clipped neutral's in the second half, and so does the colour of a strongly coloured one (saturation relative to
 /// the white above `PALE.1`). A pale one's colour (below `PALE.0`) goes over from the start: the few per cent of
@@ -206,8 +210,16 @@ fn sources(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped) -> (Le
 /// The quarter-resolution rim level of `img`: every `4 × 4` block's white-balanced RGB of its unclipped pixels
 /// above [`RIM_LO`] of the clip level, weighted (steeply) towards the clip, as densities. Pixels next to clipped
 /// ones (`margin`, by half-resolution cell) are left out, like the colour sources: they were demosaiced partly from
-/// clipped samples, and lens fringes along clipped content would pass for its colour.
-fn rim(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped, margin: &(dyn Fn(usize, usize) -> bool + Sync)) -> Level<4> {
+/// clipped samples, and lens fringes along clipped content would pass for its colour. With `lead`, only of the pixels
+/// that channel leads (the one closest to its clip).
+fn rim(
+    img: &Rgb32f,
+    wb: [f32; 3],
+    clip: f32,
+    clipped: &impl Clipped,
+    margin: &(dyn Fn(usize, usize) -> bool + Sync),
+    lead: Option<usize>,
+) -> Level<4> {
     let (w, h) = (img.width, img.height);
     let (cw, ch) = (w.div_ceil(4), h.div_ceil(4));
     let mut cells = vec![[0f32; 4]; cw * ch];
@@ -218,7 +230,11 @@ fn rim(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped, margin: &(
                 for (i, p) in img.data.get(sy * w + 4 * x..sy * w + (4 * x + 4).min(w)).unwrap_or(&[]).iter().enumerate() {
                     n += 1;
                     let top = p[0].max(p[1]).max(p[2]) / clip;
-                    if !(RIM_LO..1.0).contains(&top) || margin((4 * x + i) / 2, sy / 2) || clipped(sy * w + 4 * x + i, p).iter().any(|&c| c) {
+                    if !(RIM_LO..1.0).contains(&top)
+                        || lead.is_some_and(|c| p[c] / clip < top)
+                        || margin((4 * x + i) / 2, sy / 2)
+                        || clipped(sy * w + 4 * x + i, p).iter().any(|&c| c)
+                    {
                         continue;
                     }
                     let k = ((top - RIM_LO) / (1.0 - RIM_LO)).powi(4);
@@ -317,6 +333,26 @@ fn contradiction(p: [f32; 3], q: [f32; 3], clipping: Clipping, r: [f32; 3], clip
     if hi > 0.0 && lo > 0.0 && lo.is_finite() { (hi / lo).log2().max(0.0) } else { 0.0 }
 }
 
+/// The palest colour between the rim's and `neutral` that a pixel's own channels allow, weighed as [`contradiction`]
+/// weighs them: `neutral` itself where they allow it, and only as much of the rim's colour as they ask for. In a blue
+/// sky whose green and blue clipped, red still says how pale the sky can be; at `neutral`, green would be lifted to
+/// blue's clip level however low red is, and the sky would turn cyan.
+fn palest(p: [f32; 3], q: [f32; 3], clipping: Clipping, rim: [f32; 3], neutral: [f32; 3], clip: f32) -> [f32; 3] {
+    let mut t = 1.0f32;
+    for known in (0..3).filter(|&c| !clipping.clipped[c]) {
+        let trusted = 1.0 - bound(p, clipping.clipped, clip, known);
+        for c in (0..3).filter(|&c| c != known && !clipping.unknown(c)) {
+            // over zero: channel `c` lies higher than `known` lets it at chromaticity `r`
+            let over = |r: [f32; 3]| q[c] * trusted * r[known] - q[known] * r[c];
+            let (at_rim, at_neutral) = (over(rim), over(neutral));
+            if at_neutral > 0.0 {
+                t = t.min(if at_rim < 0.0 { at_rim / (at_rim - at_neutral) } else { 0.0 });
+            }
+        }
+    }
+    std::array::from_fn(|c| rim[c] + (neutral[c] - rim[c]) * t)
+}
+
 /// Rebuild a pixel at chromaticity `r` using its known, unclipped channels to estimate the level.
 /// Keep those channels and use saturated values as lower bounds.
 fn rebuild(p: [f32; 3], q: [f32; 3], clipping: Clipping, r: [f32; 3], clip: f32, max_level: f32) -> Option<[f32; 3]> {
@@ -362,7 +398,17 @@ pub fn reconstruct(img: &mut Rgb32f, wb: [f32; 3], clip: f32) -> usize {
 /// chromaticity of reliable unclipped content nearby, and that of `white` where there is none.
 /// Returns the number of pixels that had at least one clipped channel; the others are left exactly as they were.
 pub fn reconstruct_with(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3]) -> usize {
-    rebuild_clipped(img, wb, clip, white, &|_, p| Clipping::from_values(p, clip))
+    rebuild_clipped(img, wb, clip, white, false, &|_, p| Clipping::from_values(p, clip))
+}
+
+/// [`reconstruct_masked`] ([`reconstruct_with`] without a mask), except where there is no reliable colour nearby: a
+/// pixel whose own channels rule neutral out keeps as much of the colour its surface has just below the clip as they
+/// ask for ([`palest`]), unless they contradict that about as much. No channel is lifted above the neutral guess's.
+pub fn reconstruct_own_colour(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], mask: Option<&[u8]>) -> usize {
+    match mask.filter(|m| m.len() == img.data.len()) {
+        Some(mask) => rebuild_clipped(img, wb, clip, white, true, &|i, p| masked(mask[i], p, clip)),
+        None => rebuild_clipped(img, wb, clip, white, true, &|_, p| Clipping::from_values(p, clip)),
+    }
 }
 
 /// Bits of a [`reconstruct_masked`] mask entry: which channels of the pixel had a clipped sample (saturated: their
@@ -401,7 +447,7 @@ pub fn reconstruct_masked(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32
     if mask.len() != img.data.len() {
         return reconstruct_with(img, wb, clip, white);
     }
-    rebuild_clipped(img, wb, clip, white, &|i, p| masked(mask[i], p, clip))
+    rebuild_clipped(img, wb, clip, white, false, &|i, p| masked(mask[i], p, clip))
 }
 
 #[derive(Clone, Copy)]
@@ -440,7 +486,14 @@ fn masked(m: u8, p: &[f32; 3], clip: f32) -> Clipping {
 trait Clipped: Fn(usize, &[f32; 3]) -> [bool; 3] + Sync {}
 impl<F: Fn(usize, &[f32; 3]) -> [bool; 3] + Sync> Clipped for F {}
 
-fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], classify: &(impl Fn(usize, &[f32; 3]) -> Clipping + Sync)) -> usize {
+fn rebuild_clipped(
+    img: &mut Rgb32f,
+    wb: [f32; 3],
+    clip: f32,
+    white: [f32; 3],
+    own_colour: bool,
+    classify: &(impl Fn(usize, &[f32; 3]) -> Clipping + Sync),
+) -> usize {
     let (w, h) = (img.width, img.height);
     let clipped = |i, p: &[f32; 3]| classify(i, p).clipped;
     #[cfg(not(target_arch = "wasm32"))]
@@ -494,8 +547,8 @@ fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], c
     }
     let Some(field) = levels.first() else { return count };
     // the rim (level 0 of its pyramid holds the estimate), if there is one anywhere at all
-    let rims = {
-        let mut levels = vec![rim(img, wb, clip, &clipped, &needed)];
+    let rims_of = |lead: Option<usize>| {
+        let mut levels = vec![rim(img, wb, clip, &clipped, &needed, lead)];
         while let Some(l) = levels.last().filter(|l| l.w > 1 || l.h > 1) {
             let next = pull(l);
             levels.push(next);
@@ -503,7 +556,12 @@ fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], c
         push(&mut levels, [0.0; 4], None);
         Some(levels).filter(|levels| levels.last().is_some_and(|top| top.cells.iter().any(|c| c[3] > 0.0)))
     };
+    let rims = rims_of(None);
     let rim_field = rims.as_ref().and_then(|l| l.first());
+    // A surface running into its clip is led there by the channel that clips first: the rim of a pixel's own surface is
+    // led by a channel the pixel has clipped. (A red petal's rim, led by red, says nothing about the sky beside it, whose
+    // red never clipped.)
+    let own_rims: [Option<Vec<Level<4>>>; 3] = std::array::from_fn(|c| own_colour.then(|| rims_of(Some(c))).flatten());
     let max_level = wb.iter().cloned().fold(0.0f32, f32::max) * clip;
     let solve = |x: usize, y: usize, p: [f32; 3], clipping: Clipping| -> [f32; 3] {
         let q = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
@@ -556,7 +614,33 @@ fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], c
             std::array::from_fn(|c| a[c] + (b[c] - a[c]) * k)
         };
         let local = (trust > 0.0).then(|| rebuild(p, q, clipping, borrowed, clip, max_level)).flatten().map(past_rim);
-        let plain = (trust < 1.0).then(|| rebuild(p, q, clipping, neutral, clip, max_level)).flatten().map(past_rim);
+        let guess = || -> Option<[f32; 3]> {
+            let plain = rebuild(p, q, clipping, neutral, clip, max_level)?;
+            let neutral_off = contradiction(p, q, clipping, neutral, clip).max(1e-6);
+            let mut out = plain;
+            for (lead, levels) in own_rims.iter().enumerate().filter_map(|(c, l)| Some((c, l.as_ref()?))) {
+                let mut left = if clipping.unknown(lead) { 0.0 } else { bound(p, clipping.clipped, clip, lead) };
+                let (Some(rim), Some(whole)) = (levels.first(), levels.last().and_then(|l| l.cells.first())) else { continue };
+                if left <= 0.0 {
+                    continue;
+                }
+                // the rim nearby, then, as far as that is another surface's (a yellow petal's against the sky), the whole
+                // picture's
+                let mut kept = plain;
+                for e in [sample(rim, 4.0, x, y), *whole] {
+                    let s = e[0] + e[1] + e[2];
+                    let r = palest(p, q, clipping, [e[0] / s, e[1] / s, e[2] / s], neutral, clip);
+                    let own = 1.0 - smoothstep(BETTER.0, BETTER.1, contradiction(p, q, clipping, r, clip) / neutral_off);
+                    if let Some(k) = rebuild(p, q, clipping, r, clip, max_level).filter(|_| s > 1e-6 && own > 0.0) {
+                        kept = std::array::from_fn(|c| kept[c] + (k[c].min(plain[c]) - plain[c]) * own * left);
+                        left *= 1.0 - own;
+                    }
+                }
+                out = std::array::from_fn(|c| out[c].min(kept[c]));
+            }
+            Some(out)
+        };
+        let plain = (trust < 1.0).then(guess).flatten().map(past_rim);
         let mut out = match (local, plain) {
             (Some(a), Some(b)) => std::array::from_fn(|c| b[c] + (a[c] - b[c]) * trust),
             (Some(a), None) | (None, Some(a)) => a,

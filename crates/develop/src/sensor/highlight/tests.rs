@@ -344,3 +344,117 @@ fn a_mask_marks_the_clipped_channels() {
     assert_eq!(reconstruct_masked(&mut plain, [1.0; 3], 0.99, [1.0; 3], &mask[1..]), 0);
     assert!(plain.data == base.data);
 }
+
+/// A sky that pales from deep blue as it brightens to the right (white-balanced): green clips first, then blue; red
+/// never does. Its deep blue part is reliable colour, but not the pale part's.
+fn paling_sky(x: usize, w: usize) -> [f32; 3] {
+    let t = x as f32 / (w - 1) as f32;
+    [0.2 + 1.0 * t, 0.5 + 0.9 * t, 0.85 + 0.95 * t]
+}
+
+/// Red says how pale a sky whose green and blue clipped can be. The neutral guess lifts its green to blue's clip
+/// level, however low red is, which a colour matrix that takes green from red turns cyan; with the sky's own colour green
+/// stays near the truth, is never lifted more than by the neutral guess, and has no step anywhere.
+#[test]
+fn a_clipped_blue_sky_keeps_its_own_colour() {
+    let (w, h) = (960usize, 64usize);
+    let img0 = Rgb32f::from_fn(w, h, |x, _| sensor(paling_sky(x, w)));
+    let (mut old, mut new) = (img0.clone(), img0.clone());
+    reconstruct(&mut old, WB, 0.99);
+    assert_eq!(reconstruct_own_colour(&mut new, WB, 0.99, [1.0; 3], None), reconstruct(&mut img0.clone(), WB, 0.99));
+    let green = |img: &Rgb32f, x: usize| balanced(img.get(x, 32))[1] / paling_sky(x, w)[1] - 1.0;
+    let (mut worst_old, mut worst_new) = (0f32, 0f32);
+    for x in (0..w).filter(|&x| img0.get(x, 32)[2] >= 0.99) {
+        (worst_old, worst_new) = (worst_old.max(green(&old, x)), worst_new.max(green(&new, x)));
+    }
+    assert!(worst_old > 0.15, "the neutral guess lifts green by {worst_old}: this scene no longer shows the fault");
+    assert!(worst_new < 0.08, "green {worst_new} above the truth");
+    let step = |img: &Rgb32f| {
+        let row: Vec<[f32; 3]> = (0..w).map(|x| balanced(img.get(x, 32))).collect();
+        (1..w)
+            .map(|x| (x, (0..3).map(|c| (row[x][c] / row[x - 1][c] - 1.0).abs()).fold(0.0, f32::max)))
+            .fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a })
+    };
+    // (the largest, before and now, is where blue clips: the rim's colour carries on there)
+    assert!(step(&new).1 <= step(&old).1 + 1e-4, "steps between neighbours {:?} (before: {:?})", step(&new), step(&old));
+}
+
+/// What really is neutral past its clip (a cloud, paper, white cloth, a glint) is rebuilt as before, bit for bit, whatever
+/// clips beside it: a deep blue sky, or a red petal.
+#[test]
+fn clipped_neutrals_are_rebuilt_as_before() {
+    for beside in [[0.3f32, 0.7, 1.5], [2.4, 0.4, 0.3], [0.05, 0.05, 0.05]] {
+        let img0 = Rgb32f::from_fn(256, 64, |x, y| {
+            let level = 0.7 + 2.0 * y as f32 / 63.0;
+            sensor(if (100..156).contains(&x) { [level; 3] } else { beside })
+        });
+        let (mut old, mut new) = (img0.clone(), img0);
+        reconstruct(&mut old, WB, 0.99);
+        reconstruct_own_colour(&mut new, WB, 0.99, [1.0; 3], None);
+        for y in 0..64 {
+            for x in 100..156 {
+                let (a, b) = (old.get(x, y), new.get(x, y));
+                assert!((0..3).all(|c| (a[c] - b[c]).abs() <= 1e-4 * a[c]), "beside {beside:?}, ({x}, {y}): {a:?} then {b:?}");
+            }
+        }
+    }
+}
+
+/// Another surface's colour doesn't cross an edge: a clipped sky beside clipped skin, petals, foliage or a thin dark
+/// branch is no further off the sky away from it than before, and no channel anywhere is lifted above the neutral
+/// guess's.
+#[test]
+fn own_colour_does_not_cross_edges_or_lift_more_than_neutral() {
+    let sky = [0.9f32, 1.3, 1.75];
+    for other in [[2.45f32, 1.2, 0.8], [2.44, 0.5, 0.3], [0.6, 0.97, 0.3], [0.05, 0.05, 0.03]] {
+        let img0 = Rgb32f::from_fn(192, 96, |x, y| {
+            sensor(if y < 16 {
+                sky.map(|v| v * 0.74) // the sky just below its clip
+            } else if (90..102).contains(&x) {
+                other
+            } else {
+                sky
+            })
+        });
+        let (mut old, mut new) = (img0.clone(), img0);
+        reconstruct(&mut old, WB, 0.99);
+        reconstruct_own_colour(&mut new, WB, 0.99, [1.0; 3], None);
+        for (i, (a, b)) in old.data.iter().zip(&new.data).enumerate() {
+            assert!((0..3).all(|c| b[c] <= a[c] * 1.0001 + 1e-6), "{other:?}, pixel {i}: {a:?} then {b:?}");
+        }
+        // (right beside a petal just below its clip, today's rebuild already mixes the petal into the rim it carries on)
+        let off = |img: &Rgb32f, x: usize, y: usize| {
+            let (got, away) = (chroma(balanced(img.get(x, y))), chroma(balanced(img.get(20, y))));
+            (0..3).map(|c| (got[c] - away[c]).abs()).fold(0.0, f32::max)
+        };
+        for y in 40..96 {
+            for x in [86, 88, 103, 105] {
+                let (was, now) = (off(&old, x, y), off(&new, x, y));
+                assert!(now <= was.max(0.01) + 0.005, "{other:?}, ({x}, {y}): {now} off the sky away from it (before: {was})");
+            }
+        }
+    }
+}
+
+/// A yellow petal just below its clip is led by green, as the sky is, so beside it the rim nearby is the petal's: the sky
+/// there takes the picture's own rim, not the neutral guess.
+#[test]
+fn a_sky_beside_a_yellow_petal_keeps_its_own_colour() {
+    let sky = [0.9f32, 1.3, 1.75];
+    let img0 = Rgb32f::from_fn(256, 160, |x, y| {
+        sensor(if y < 48 {
+            sky.map(|v| v * 0.74)
+        } else if (120..136).contains(&x) && y > 100 {
+            // (veined, so that it is no reliable colour either: its cells all lie on strong edges)
+            [1.1, 0.97, 0.3].map(|v| if (x / 2 + y / 2) % 2 == 0 { v } else { v * 0.6 })
+        } else {
+            sky
+        })
+    });
+    let (mut old, mut new) = (img0.clone(), img0);
+    reconstruct(&mut old, WB, 0.99);
+    reconstruct_own_colour(&mut new, WB, 0.99, [1.0; 3], None);
+    let worst = |img: &Rgb32f| (104..159).flat_map(|y| [112, 115, 140, 143].map(|x| balanced(img.get(x, y))[1])).fold(0.0f32, f32::max);
+    assert!(worst(&old) > 1.45, "green {} beside the petal before: this scene no longer shows the fault", worst(&old));
+    assert!(worst(&new) < 1.36, "green {} beside the petal, 1.3 in truth", worst(&new));
+}

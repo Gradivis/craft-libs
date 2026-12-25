@@ -653,3 +653,26 @@ fn non_square_pixels_keep_the_stretched_grid_without_a_mosaic_clip_mask() {
         assert_eq!(image, raw.develop_balanced(Method::Ahd, DAYLIGHT).unwrap());
     }
 }
+
+/// A blue sky paling to the right (green clips first, then blue, red never), through every demosaic, X-Trans included:
+/// where blue clipped, the neutral guess lifts green over the truth; the sky's own colour keeps it near.
+#[test]
+fn a_clipped_blue_sky_keeps_its_own_colour_through_every_demosaic() {
+    let (w, h) = (384usize, 48usize);
+    let sky = |x: usize| {
+        let t = x as f32 / (w - 1) as f32;
+        [0.2 + 0.75 * t, 0.5 + 0.75 * t, 0.8 + 0.85 * t]
+    };
+    for (name, cfa, method) in layouts() {
+        let raw = raw_of(w, h, &cfa, DAYLIGHT, |x, _| sky(x));
+        let (img, mask) = raw.develop_balanced_masked(method, DAYLIGHT, CLIP).unwrap();
+        let mask = mask.expect("clipped samples");
+        let (mut old, mut new) = (img.clone(), img);
+        highlight::reconstruct_masked(&mut old, DAYLIGHT, CLIP, [1.0; 3], &mask);
+        highlight::reconstruct_own_colour(&mut new, DAYLIGHT, CLIP, [1.0; 3], Some(&mask));
+        let green = |img: &Rgb32f| (w * 3 / 5..w * 19 / 20).map(|x| img.get(x, h / 2)[1] / sky(x)[1] - 1.0).fold(0.0f32, f32::max);
+        let (was, now) = (green(&old), green(&new));
+        assert!(was > 0.1, "{name}: green only {was} over the truth, so this sky no longer shows the fault");
+        assert!(now < 0.6 * was, "{name}: green {now} over the truth (was {was})");
+    }
+}
